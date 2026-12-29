@@ -59,3 +59,18 @@ its ownership checker has known gaps. Do not use in production.
 ## License
 
 MPL-2.0 — chosen to match the Firefox lineage: file-level copyleft keeps improvements to these files open while allowing combination with other code, exactly as Firefox itself is licensed.
+
+## v0.2.0 — working text browser (tested live 2026-12-29)
+
+Standing on the shoulders of giants: curl (TLS/OpenSSL) fetch, node (V8) JS — declared dependency. Our code owns URL policy,
+extraction, links, history and the shell.
+
+    firefox-core-blood browse https://example.com   # real fetch, title, text, numbered links, inline scripts
+    firefox-core-blood js 'console.log(6*7)'
+
+Verified live: `browse https://example.com` and an Arabic Wikipedia page
+(Rust), unit tests green. Honest limits: no CSS layout, images, window,
+cookies, or DOM API for page scripts yet — not a full Firefox/Chromium.
+
+Download: https://github.com/owlsfiles-ai/firefox-core-blood/releases/download/v0.2.0/firefox-core-blood-linux-x86_64.tar.gz
+Licence: MPL-2.0. Not affiliated with Mozilla or Google.
