@@ -1,0 +1,639 @@
+/// Clean-room browser-core seed in Blood: URL policy, HTML text/link
+/// extraction, session history. NOT a full browser: no JS, no TLS,
+/// no networking, no layout/paint. Inspired by Firefox architecture
+/// (reader mode, tracking protection) — not affiliated with Mozilla.
+/// Blood is early pre-alpha (anomalyco/blood); pinned to 0.0.26.
+namespace firefox_core_blood
+
+pub struct Url {
+    ok: bool,
+    scheme: str,
+    host: str,
+    port: u64,
+    path: str,
+    query: str,
+    error: str,
+}
+
+pub struct Clean {
+    url: Url,
+    removed: u64,
+}
+
+pub struct History {
+    entries: Vec<str>,
+    index: u64,
+    has: bool,
+}
+
+fn bad(error: str) -> Url {
+    Url { ok: false, scheme: "", host: "", port: 0, path: "/", query: "", error: error.clone() }
+}
+
+fn codes(s: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for c in s.chars() { out.push(c.to_u64()) }
+    out
+}
+
+fn append_cp(mut s: str, cp: u64) {
+    let bytes: Vec<u8> = []
+    if cp < 128 {
+        bytes.push(cp.to_u8())
+    } else if cp < 2048 {
+        bytes.push((192 + cp / 64).to_u8())
+        bytes.push((128 + cp % 64).to_u8())
+    } else if cp < 65536 {
+        bytes.push((224 + cp / 4096).to_u8())
+        bytes.push((128 + (cp / 64) % 64).to_u8())
+        bytes.push((128 + cp % 64).to_u8())
+    } else {
+        bytes.push((240 + cp / 262144).to_u8())
+        bytes.push((128 + (cp / 4096) % 64).to_u8())
+        bytes.push((128 + (cp / 64) % 64).to_u8())
+        bytes.push((128 + cp % 64).to_u8())
+    }
+    let decoded = try { std.text.from_utf8(bytes)? } catch {
+        std.Malformed {} => ""
+    }
+    s.push(decoded)
+}
+
+fn slice_str(s: str, start: u64, end: u64) -> str {
+    let cs = codes(s)
+    let out = ""
+    let i = start
+    loop {
+        if i >= end || i >= cs.len() { break }
+        append_cp(mut out, cs[i])
+        i += 1
+    }
+    out
+}
+
+fn lower_str(s: str) -> str {
+    let out = ""
+    for c in codes(s) {
+        if c >= 65 && c <= 90 { append_cp(mut out, c + 32) } else { append_cp(mut out, c) }
+    }
+    out
+}
+
+fn find_code(cs: Vec<u64>, cp: u64, start: u64) -> u64 {
+    let i = start
+    loop {
+        if i >= cs.len() { break cs.len() }
+        if cs[i] == cp { break i }
+        i += 1
+    }
+}
+
+fn find_sub(hay: str, needle: str, start: u64) -> u64 {
+    let h = codes(hay)
+    let n = codes(needle)
+    if n.len() == 0 { return start }
+    let i = start
+    loop {
+        if i + n.len() > h.len() { break h.len() }
+        let matched = true
+        let j: u64 = 0
+        loop {
+            if j >= n.len() { break }
+            if h[i + j] != n[j] { matched = false }
+            j += 1
+        }
+        if matched { break i }
+        i += 1
+    }
+}
+
+fn ends_with_str(s: str, suffix: str) -> bool {
+    let a = codes(s)
+    let b = codes(suffix)
+    if b.len() > a.len() { return false }
+    let i: u64 = 0
+    let matched = true
+    loop {
+        if i >= b.len() { break }
+        if a[a.len() - b.len() + i] != b[i] { matched = false }
+        i += 1
+    }
+    matched
+}
+
+fn dangerous(s: str) -> bool {
+    for c in codes(s) {
+        if c < 32 || c == 127 || c == 92 { return true }
+        if c >= 8234 && c <= 8238 { return true }
+        if c >= 8294 && c <= 8297 { return true }
+        if c >= 8203 && c <= 8207 { return true }
+        if c == 65279 { return true }
+    }
+    false
+}
+
+fn split_char(s: str, sep: u64) -> Vec<str> {
+    let cs = codes(s)
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i > cs.len() { break }
+        if i == cs.len() || cs[i] == sep {
+            parts.push(slice_str(s, start, i))
+            start = i + 1
+        }
+        i += 1
+    }
+    parts
+}
+
+fn normalize_path(path: str) -> str {
+    let parts: Vec<str> = []
+    for seg in split_char(path, 47) {
+        if seg == ".." {
+            if parts.len() > 0 {
+                let kept: Vec<str> = []
+                let i: u64 = 0
+                loop {
+                    if i + 1 >= parts.len() { break }
+                    kept.push(parts[i].clone())
+                    i += 1
+                }
+                parts = kept
+            }
+        } else if seg != "" && seg != "." {
+            parts.push(seg.clone())
+        }
+    }
+    let out = "/"
+    let i: u64 = 0
+    loop {
+        if i >= parts.len() { break }
+        if i > 0 { out.push("/") }
+        out.push(parts[i])
+        i += 1
+    }
+    if ends_with_str(path, "/") && !ends_with_str(out, "/") { out.push("/") }
+    out
+}
+
+fn private_host(host: str) -> bool {
+    if host == "localhost" || ends_with_str(host, ".localhost") || ends_with_str(host, ".local") {
+        return true
+    }
+    if host.starts_with("127.") || host.starts_with("10.") || host.starts_with("192.168.")
+        || host.starts_with("169.254.") || host.starts_with("0.") || host.starts_with("172.16.")
+        || host.starts_with("172.17.") || host.starts_with("172.18.") || host.starts_with("172.19.")
+        || host.starts_with("172.2") || host.starts_with("172.30.") || host.starts_with("172.31.") {
+        return true
+    }
+    // Single numeric label (2130706433) or hex label (0x7f...) is an IP spelling.
+    let cs = codes(host)
+    let all_digits = cs.len() > 0
+    for c in cs {
+        if c < 48 || c > 57 { all_digits = false }
+    }
+    if all_digits { return true }
+    if host.contains("0x") { return true }
+    false
+}
+
+pub fn parse_url(input: str) -> Url {
+    let s = input.trim()
+    if s.is_empty() { return bad("empty URL") }
+    if dangerous(s) || s.contains(" ") { return bad("control/bidi/backslash/space in URL") }
+    let lower = lower_str(s)
+    if lower.contains("%00") || lower.contains("%0d") || lower.contains("%0a") || lower.contains("%09") {
+        return bad("encoded control in URL")
+    }
+    let cs = codes(s)
+    let colon = find_code(cs, 58, 0)
+    if colon >= cs.len() { return bad("missing scheme") }
+    let scheme = lower_str(slice_str(s, 0, colon))
+    if scheme != "http" && scheme != "https" {
+        let msg = "scheme not allowed: "
+        msg.push(scheme)
+        return bad(msg)
+    }
+    let rest = slice_str(s, colon + 1, cs.len())
+    if !rest.starts_with("//") { return bad("expected // after scheme") }
+    let after = slice_str(rest, 2, codes(rest).len())
+    let acs = codes(after)
+    let auth_end = acs.len()
+    for sep in [47u64, 63, 35] {
+        let at = find_code(acs, sep, 0)
+        if at < auth_end { auth_end = at }
+    }
+    let authority = slice_str(after, 0, auth_end)
+    if authority.contains("@") { return bad("credentials in URL are rejected") }
+    if authority.starts_with("[") { return bad("IPv6 hosts not supported in this seed") }
+    let host = authority.clone()
+    let port: u64 = 0
+    let auth_cs = codes(authority)
+    let port_colon = find_code(auth_cs, 58, 0)
+    if port_colon < auth_cs.len() {
+        host = slice_str(authority, 0, port_colon)
+        let port_str = slice_str(authority, port_colon + 1, auth_cs.len())
+        if port_str.is_empty() { return bad("bad port") }
+        for c in codes(port_str) {
+            if c < 48 || c > 57 { return bad("bad port") }
+            port = port * 10 + (c - 48)
+            if port > 65535 { return bad("port out of range") }
+        }
+        if port == 0 { return bad("port out of range") }
+    }
+    host = lower_str(host)
+    if ends_with_str(host, ".") { host = slice_str(host, 0, codes(host).len() - 1) }
+    if host.is_empty() { return bad("empty host") }
+    for c in codes(host) {
+        let ok_char = (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 46
+        if !ok_char { return bad("invalid or non-ASCII host: use punycode (xn--)") }
+    }
+    if host.contains("..") || host.starts_with(".") || host.starts_with("-") || ends_with_str(host, "-") {
+        return bad("invalid host label")
+    }
+    if private_host(host) { return bad("private/loopback host rejected (SSRF guard)") }
+    if (scheme == "http" && port == 80) || (scheme == "https" && port == 443) { port = 0 }
+    let tail = slice_str(after, auth_end, acs.len())
+    let tcs = codes(tail)
+    let hash = find_code(tcs, 35, 0)
+    let before_frag = slice_str(tail, 0, hash)
+    let bcs = codes(before_frag)
+    let qmark = find_code(bcs, 63, 0)
+    let path_raw = slice_str(before_frag, 0, qmark)
+    let query = if qmark < bcs.len() { slice_str(before_frag, qmark + 1, bcs.len()) } else { "" }
+    Url {
+        ok: true, scheme: scheme.clone(), host: host.clone(), port: port,
+        path: normalize_path(if path_raw.is_empty() { "/" } else { path_raw }),
+        query: query, error: "",
+    }
+}
+
+pub fn serialize(u: Url) -> str {
+    if !u.ok {
+        let msg = "BLOCKED ("
+        msg.push(u.error)
+        msg.push(")")
+        return msg
+    }
+    let out = ""
+    out.push(u.scheme)
+    out.push("://")
+    out.push(u.host)
+    if u.port > 0 {
+        out.push(":")
+        std.text.push_u64(mut out, u.port)
+    }
+    out.push(u.path)
+    if !u.query.is_empty() {
+        out.push("?")
+        out.push(u.query)
+    }
+    out
+}
+
+/// Firefox-style innovation: strip known tracking parameters and
+/// report how many were removed instead of silently rewriting.
+pub fn strip_tracking(u: Url) -> Clean {
+    let removed: u64 = 0
+    if u.query.is_empty() { return Clean { url: u.clone(), removed: 0 } }
+    let kept: Vec<str> = []
+    for kv in split_char(u.query, 38) {
+        let key = lower_str(split_char(kv, 61)[0])
+        let track = key.starts_with("utm_") || key == "fbclid" || key == "gclid"
+            || key == "msclkid" || key == "mc_cid" || key == "igshid"
+        if track { removed += 1 } else { kept.push(kv.clone()) }
+    }
+    let query = ""
+    let i: u64 = 0
+    loop {
+        if i >= kept.len() { break }
+        if i > 0 { query.push("&") }
+        query.push(kept[i])
+        i += 1
+    }
+    Clean {
+        url: Url { ok: u.ok, scheme: u.scheme.clone(), host: u.host.clone(), port: u.port,
+                   path: u.path.clone(), query: query, error: u.error.clone() },
+        removed: removed,
+    }
+}
+
+pub fn decode_entities(s: str) -> str {
+    s.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
+        .replace("&quot;", "\"").replace("&#39;", "'").replace("&nbsp;", " ")
+        .replace("&#x09;", "\t").replace("&#9;", "\t")
+}
+
+pub fn resolve(base: Url, href_raw: str) -> Url {
+    let href = decode_entities(href_raw).trim()
+    if dangerous(href) { return bad("control/bidi/backslash in href") }
+    if href.is_empty() { return base.clone() }
+    let cs = codes(href)
+    let colon = find_code(cs, 58, 0)
+    let slash = find_code(cs, 47, 0)
+    if colon < cs.len() && colon < slash {
+        return parse_url(href)
+    }
+    if href.starts_with("//") {
+        let full = ""
+        full.push(base.scheme)
+        full.push(":")
+        full.push(href)
+        return parse_url(full)
+    }
+    let hash = find_code(cs, 35, 0)
+    let before = slice_str(href, 0, hash)
+    let bcs = codes(before)
+    let qmark = find_code(bcs, 63, 0)
+    let path_part = slice_str(before, 0, qmark)
+    let query = if qmark < bcs.len() { slice_str(before, qmark + 1, bcs.len()) } else { "" }
+    let path = base.path.clone()
+    if path_part.starts_with("/") {
+        path = normalize_path(path_part)
+    } else if !path_part.is_empty() {
+        let pcs = codes(base.path)
+        let last_slash: u64 = 0
+        let i: u64 = 0
+        loop {
+            if i >= pcs.len() { break }
+            if pcs[i] == 47 { last_slash = i }
+            i += 1
+        }
+        let merged = slice_str(base.path, 0, last_slash + 1)
+        merged.push(path_part)
+        path = normalize_path(merged)
+    }
+    Url { ok: true, scheme: base.scheme.clone(), host: base.host.clone(), port: base.port,
+          path: path, query: query, error: "" }
+}
+
+pub fn history_push(h: History, url: str) -> History {
+    let entries: Vec<str> = []
+    if h.has {
+        let i: u64 = 0
+        loop {
+            if i > h.index || i >= h.entries.len() { break }
+            entries.push(h.entries[i].clone())
+            i += 1
+        }
+    }
+    entries.push(url.clone())
+    History { entries: entries, index: entries.len() - 1, has: true }
+}
+
+pub fn history_back(h: History) -> History {
+    if h.has && h.index > 0 {
+        return History { entries: h.entries.clone(), index: h.index - 1, has: true }
+    }
+    h.clone()
+}
+
+pub fn history_forward(h: History) -> History {
+    if h.has && h.index + 1 < h.entries.len() {
+        return History { entries: h.entries.clone(), index: h.index + 1, has: true }
+    }
+    h.clone()
+}
+
+fn tag_name(tag: str) -> str {
+    let cs = codes(lower_str(tag.trim()))
+    let start: u64 = 0
+    if cs.len() > 0 && cs[0] == 47 { start = 1 }
+    let end = start
+    loop {
+        if end >= cs.len() { break }
+        let c = cs[end]
+        let name_char = (c >= 97 && c <= 122) || (c >= 48 && c <= 57)
+        if !name_char { break }
+        end += 1
+    }
+    slice_str(lower_str(tag.trim()), start, end)
+}
+
+fn is_skip_block(name: str) -> bool {
+    name == "script" || name == "style" || name == "iframe" || name == "object"
+        || name == "embed" || name == "noscript" || name == "svg" || name == "math"
+        || name == "template" || name == "form" || name == "button"
+        || name == "select" || name == "textarea" || name == "title"
+}
+
+fn is_block_tag(name: str) -> bool {
+    name == "p" || name == "div" || name == "section" || name == "article"
+        || name == "li" || name == "ul" || name == "ol" || name == "tr"
+        || name == "h1" || name == "h2" || name == "h3" || name == "h4"
+        || name == "h5" || name == "h6" || name == "blockquote" || name == "pre"
+        || name == "br" || name == "hr" || name == "header" || name == "footer"
+}
+
+/// Reader-mode text extraction. Foreign content (svg/math), scripts
+/// and forms never become text.
+pub fn render_text(html: str) -> str {
+    let cs = codes(html)
+    let out = ""
+    let skip = ""
+    let i: u64 = 0
+    loop {
+        if i >= cs.len() { break }
+        if cs[i] == 60 {
+            let gt = find_code(cs, 62, i)
+            if gt >= cs.len() { break }
+            let tag = slice_str(html, i + 1, gt)
+            let name = tag_name(tag)
+            let closing = tag.trim().starts_with("/")
+            if !skip.is_empty() {
+                if closing && name == skip { skip = "" }
+            } else if !closing && is_skip_block(name) {
+                if !ends_with_str(tag.trim(), "/") { skip = name }
+            } else if is_block_tag(name) {
+                out.push("\n")
+            }
+            i = gt + 1
+        } else {
+            if skip.is_empty() { append_cp(mut out, cs[i]) }
+            i += 1
+        }
+    }
+    let decoded = decode_entities(out)
+    let result = ""
+    for line in decoded.lines() {
+        let clean = line.trim()
+        if !clean.is_empty() {
+            if !result.is_empty() { result.push("\n") }
+            result.push(clean)
+        }
+    }
+    result
+}
+
+pub fn extract_title(html: str) -> str {
+    let lower = lower_str(html)
+    let start = find_sub(lower, "<title", 0)
+    if start >= codes(lower).len() { return "" }
+    let cs = codes(html)
+    let gt = find_code(cs, 62, start)
+    if gt >= cs.len() { return "" }
+    let close = find_sub(lower, "</title", gt)
+    if close >= cs.len() { return "" }
+    decode_entities(slice_str(html, gt + 1, close)).trim()
+}
+
+/// First href per <a> wins; entities decoded before the scheme check.
+pub fn extract_links(html: str, base: Url) -> Vec<str> {
+    let lower = lower_str(html)
+    let lcs = codes(lower)
+    let links: Vec<str> = []
+    let pos: u64 = 0
+    loop {
+        if links.len() >= 500 { break }
+        let start = find_sub(lower, "<a", pos)
+        if start >= lcs.len() { break }
+        let gt = find_code(lcs, 62, start)
+        if gt >= lcs.len() { break }
+        let tag = slice_str(html, start, gt)
+        let tag_lower = lower_str(tag)
+        let h = find_sub(tag_lower, "href", 0)
+        if h < codes(tag_lower).len() {
+            let tcs = codes(tag)
+            let eq = find_code(tcs, 61, h)
+            if eq < tcs.len() {
+                let v = slice_str(tag, eq + 1, tcs.len()).trim()
+                let vcs = codes(v)
+                let value = v.clone()
+                if vcs.len() > 0 && (vcs[0] == 34 || vcs[0] == 39) {
+                    let end = find_code(vcs, vcs[0], 1)
+                    value = slice_str(v, 1, end)
+                } else {
+                    let end = find_code(vcs, 32, 0)
+                    value = slice_str(v, 0, end)
+                }
+                links.push(serialize(resolve(base, value)))
+            }
+        }
+        pos = gt + 1
+    }
+    links
+}
+
+fn load(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let raw_args = std.os.args()
+        let args = if raw_args.len() > 0 && (raw_args[0] == "url" || raw_args[0] == "render" || raw_args[0] == "links") {
+            raw_args
+        } else if raw_args.len() > 1 {
+            raw_args.slice(1, raw_args.len())
+        } else {
+            raw_args
+        }
+        if args.len() >= 2 && args[0] == "url" {
+            let u = parse_url(args[1])
+            if u.ok {
+                let clean = strip_tracking(u)
+                let out = "ok: "
+                out.push(serialize(clean.url))
+                out.push("\n")
+                if clean.removed > 0 {
+                    out.push("tracking parameters removed: ")
+                    std.text.push_u64(mut out, clean.removed)
+                    out.push("\n")
+                }
+                std.sys.Stdio.write_out(out)?
+            } else {
+                let msg = "rejected: "
+                msg.push(u.error)
+                std.sys.Stdio.eprintln(msg)
+            }
+        } else if args.len() >= 2 && args[0] == "render" {
+            let html = load(args[1])?
+            let out = ""
+            let title = extract_title(html)
+            if !title.is_empty() {
+                out.push("# ")
+                out.push(title)
+                out.push("\n\n")
+            }
+            out.push(render_text(html))
+            out.push("\n")
+            std.sys.Stdio.write_out(out)?
+        } else if args.len() >= 3 && args[0] == "links" {
+            let base = parse_url(args[2])
+            if !base.ok {
+                let msg = "rejected base: "
+                msg.push(base.error)
+                std.sys.Stdio.eprintln(msg)
+            } else {
+                let html = load(args[1])?
+                let out = ""
+                for link in extract_links(html, base) {
+                    out.push(link)
+                    out.push("\n")
+                }
+                std.sys.Stdio.write_out(out)?
+            }
+        } else {
+            std.sys.Stdio.eprintln("firefox-core-blood 0.1.0 (seed, not a full browser) — usage: url <url> | render <file.html> | links <file.html> <base-url>")
+        }
+    }
+}
+
+test "normalizes case port and dots" {
+    assert serialize(parse_url("HTTPS://Example.COM:443/a/../b/./c")) == "https://example.com/b/c"
+}
+
+test "rejects dangerous schemes" {
+    assert !parse_url("javascript:alert(1)").ok
+    assert !parse_url("data:text/html,x").ok
+    assert !parse_url("file:///etc/passwd").ok
+}
+
+test "rejects credentials and private hosts" {
+    assert !parse_url("https://trusted.example@evil.example/").ok
+    assert !parse_url("http://127.0.0.1/").ok
+    assert !parse_url("http://2130706433/").ok
+    assert !parse_url("http://169.254.169.254/").ok
+    assert !parse_url("http://localhost/").ok
+}
+
+test "tracking parameters stripped" {
+    let clean = strip_tracking(parse_url("https://example.com/a?utm_source=x&id=7&fbclid=y"))
+    assert serialize(clean.url) == "https://example.com/a?id=7"
+    assert clean.removed == 2
+}
+
+test "resolves relative links" {
+    let base = parse_url("https://example.com/a/b/page.html")
+    assert serialize(resolve(base, "../c")) == "https://example.com/a/c"
+    assert !resolve(base, "javascript:alert(1)").ok
+}
+
+test "entity encoded javascript link blocked" {
+    let base = parse_url("https://example.com/")
+    let links = extract_links("<a href=\"javas&#x09;cript:alert(1)\">x</a><a href=\"/ok\">y</a>", base)
+    assert links.len() == 2
+    assert links[0].starts_with("BLOCKED")
+    assert links[1] == "https://example.com/ok"
+}
+
+test "reader mode drops script svg and forms" {
+    let text = render_text("<title>T</title><h1>Hello</h1><script>alert(1)</script><svg><animate onbegin=alert(1)></svg><form><button>Send</button></form><p>World</p>")
+    assert text.contains("Hello")
+    assert text.contains("World")
+    assert !text.contains("alert")
+    assert !text.contains("Send")
+}
+
+test "history truncates forward" {
+    let h = History { entries: [], index: 0, has: false }
+    h = history_push(h, "https://a.example/")
+    h = history_push(h, "https://b.example/")
+    h = history_back(h)
+    assert h.entries[h.index] == "https://a.example/"
+    h = history_push(h, "https://c.example/")
+    h = history_forward(h)
+    assert h.entries[h.index] == "https://c.example/"
+}
