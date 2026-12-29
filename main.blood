@@ -567,7 +567,7 @@ fn load(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malf
 pub fn main() fails { std.sys.IoError, std.Malformed, std.sys.Nonzero } {
     provide { std.sys.Host } {
         let raw_args = std.os.args()
-        let args = if raw_args.len() > 0 && (raw_args[0] == "url" || raw_args[0] == "render" || raw_args[0] == "links" || raw_args[0] == "browse" || raw_args[0] == "js") {
+        let args = if raw_args.len() > 0 && (raw_args[0] == "url" || raw_args[0] == "render" || raw_args[0] == "links" || raw_args[0] == "browse" || raw_args[0] == "js" || raw_args[0] == "gui" || raw_args[0] == "shell" || raw_args[0] == "doctor") {
             raw_args
         } else if raw_args.len() > 1 {
             raw_args.slice(1, raw_args.len())
@@ -623,11 +623,554 @@ pub fn main() fails { std.sys.IoError, std.Malformed, std.sys.Nonzero } {
             std.sys.Stdio.write_out(browse(args[1])?)?
         } else if args.len() >= 2 && args[0] == "js" {
             std.sys.Stdio.write_out(run_js(args[1])?)?
+        } else if args.len() >= 1 && args[0] == "gui" {
+            std.sys.Stdio.write_out(gui(args)?)?
+        } else if args.len() >= 1 && args[0] == "shell" {
+            std.sys.Stdio.write_out(shell_mode(args)?)?
+        } else if args.len() >= 1 && args[0] == "doctor" {
+            std.sys.Stdio.write_out(doctor()?)?
         } else {
-            std.sys.Stdio.eprintln("firefox-core-blood 0.2.0 (seed, not a full browser) — usage: browse <url> | js <expr> | url <url> | render <file.html> | links <file.html> <base-url>")
+            std.sys.Stdio.eprintln("firefox-core-blood 0.3.0 — usage: gui [url|search] | shell [url|search] | doctor | browse <url> | js <expr> | url <url> | render <file.html> | links <file.html> <base-url>")
         }
     }
 }
+
+
+// v0.3.0 graphical browser: see README for honest architecture.
+pub fn percent_encode(s: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = ""
+    for cp in codes(s) {
+        let plain = (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)
+            || (cp >= 48 && cp <= 57) || cp == 45 || cp == 95 || cp == 46 || cp == 126
+        if plain {
+            append_cp(mut out, cp)
+        } else {
+            let bytes: Vec<u64> = []
+            if cp < 128 { bytes.push(cp) }
+            else if cp < 2048 { bytes.push(192 + cp / 64); bytes.push(128 + cp % 64) }
+            else if cp < 65536 { bytes.push(224 + cp / 4096); bytes.push(128 + (cp / 64) % 64); bytes.push(128 + cp % 64) }
+            else { bytes.push(240 + cp / 262144); bytes.push(128 + (cp / 4096) % 64); bytes.push(128 + (cp / 64) % 64); bytes.push(128 + cp % 64) }
+            for b in bytes {
+                out.push("%")
+                out.push(slice_str(hex, b / 16, b / 16 + 1))
+                out.push(slice_str(hex, b % 16, b % 16 + 1))
+            }
+        }
+    }
+    out
+}
+
+/// Omnibox: full URL -> policy-checked (and cleaned per variant);
+/// bare domain -> https; anything else -> DuckDuckGo search.
+pub fn omnibox(input: str) -> str {
+    let t = input.trim()
+    if t.is_empty() { return "" }
+    // Explicit local dev server typed by the user (not a page link):
+    if t.starts_with("http://localhost") || t.starts_with("https://localhost")
+        || t.starts_with("http://127.0.0.1") { return t }
+    let u = parse_url(t)
+    if u.ok { return serialize(strip_tracking(u).url) }
+    if !t.contains(" ") && t.contains(".") {
+        let full = "https://"
+        full.push(t)
+        let u2 = parse_url(full)
+        if u2.ok { return serialize(strip_tracking(u2).url) }
+    }
+    let out = "https://duckduckgo.com/?q="
+    out.push(percent_encode(t))
+    out
+}
+
+fn home_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("HOME") {
+        Option.Some(v) => v,
+        Option.None => "/tmp",
+    }
+}
+
+fn data_dir() -> str needs { std.sys.Env } {
+    let out = home_dir()
+    out.push("/.local/share/firefox-core-blood")
+    out
+}
+
+fn which(name: str) -> str needs { std.sys.Process } {
+    let argv: Vec<str> = ["which", name.clone()]
+    let found = try { run_argv(argv)? } catch {
+        std.sys.Nonzero {} => ""
+        std.sys.IoError {} => ""
+    }
+    found.trim()
+}
+
+fn engine_candidates() -> Vec<str> {
+    ["firefox", "firefox-esr", "chromium", "chromium-browser", "google-chrome", "google-chrome-stable", "brave-browser", "/opt/meta-chromium/chrome", "/usr/bin/firefox", "/snap/bin/firefox"]
+}
+
+fn find_engine() -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let override = match std.sys.Env.var("BLOOD_BROWSER_ENGINE") {
+        Option.Some(v) => v,
+        Option.None => "",
+    }
+    if !override.is_empty() {
+        if override.contains("/") {
+            if std.sys.Fs.exists(override)? { return override }
+        } else {
+            let w = which(override)
+            if !w.is_empty() { return w }
+        }
+    }
+    for cand in engine_candidates() {
+        if cand.contains("/") {
+            if std.sys.Fs.exists(cand)? { return cand.clone() }
+        } else {
+            let w = which(cand)
+            if !w.is_empty() { return w }
+        }
+    }
+    ""
+}
+
+fn chromium_candidates() -> Vec<str> {
+    ["chromium", "chromium-browser", "google-chrome", "google-chrome-stable",
+     "brave-browser", "microsoft-edge", "/opt/meta-chromium/chrome",
+     "/usr/bin/chromium", "/snap/bin/chromium"]
+}
+
+fn find_chromium() -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let override = match std.sys.Env.var("BLOOD_BROWSER_ENGINE") {
+        Option.Some(v) => v,
+        Option.None => "",
+    }
+    if !override.is_empty() && !override.contains("firefox") {
+        if override.contains("/") {
+            if std.sys.Fs.exists(override)? { return override }
+        } else {
+            let w = which(override)
+            if !w.is_empty() { return w }
+        }
+    }
+    for cand in chromium_candidates() {
+        if cand.contains("/") {
+            if std.sys.Fs.exists(cand)? { return cand.clone() }
+        } else {
+            let w = which(cand)
+            if !w.is_empty() { return w }
+        }
+    }
+    ""
+}
+
+fn write_file(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, content)?
+}
+
+fn launch_detached(argv: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let full: Vec<str> = ["sh", "-c", "exec \"$@\" >/dev/null 2>&1 &", "sh"]
+    for a in argv { full.push(a.clone()) }
+    let _launched = run_argv(full)?
+}
+
+
+fn maybe_no_sandbox(mut argv: Vec<str>) needs { std.sys.Env } {
+    let v = match std.sys.Env.var("BLOOD_BROWSER_NO_SANDBOX") {
+        Option.Some(x) => x,
+        Option.None => "",
+    }
+    if v == "1" { argv.push("--no-sandbox") }
+}
+
+fn shell_html() -> str {
+    r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><title>firefox-core-blood shell</title>
+<style>body{margin:0;font-family:system-ui,sans-serif;background:rgb(32,33,36);color:rgb(232,234,237)}
+#tabs{display:flex;gap:4px;padding:6px 6px 0;align-items:flex-end;overflow-x:auto}
+.tab{background:rgb(53,54,58);border-radius:8px 8px 0 0;padding:7px 10px;max-width:220px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer;font-size:13px}
+.tab.on{background:rgb(64,66,70)} .tab b{margin-left:8px;color:rgb(180,180,180)}
+#bar{display:flex;gap:6px;padding:8px;background:rgb(64,66,70);align-items:center}
+button{background:rgb(80,82,86);color:inherit;border:0;border-radius:6px;padding:7px 11px;cursor:pointer;font-size:14px}
+button:hover{background:rgb(95,97,102)} #addr{flex:1;padding:9px 12px;border-radius:16px;border:0;font-size:15px}
+#bm{display:flex;gap:6px;padding:4px 8px;background:rgb(53,54,58);overflow-x:auto;font-size:13px}
+#bm a{color:rgb(160,200,255);text-decoration:none;white-space:nowrap;cursor:pointer}
+#view{width:100%;height:calc(100vh - 128px);object-fit:contain;background:white;display:block;outline:none}
+#status{font-size:12px;padding:3px 8px;background:rgb(40,41,44);white-space:nowrap;overflow:hidden}
+#panel{position:fixed;right:8px;top:110px;background:rgb(45,46,50);border-radius:10px;padding:12px;max-width:460px;max-height:70vh;overflow:auto;display:none;z-index:9}
+#panel a{color:rgb(160,200,255);display:block;margin:5px 0;cursor:pointer;font-size:13px;word-break:break-all}
+</style></head><body>
+<div id="tabs"></div>
+<div id="bar"><button id="back" title="Back">&#8592;</button><button id="fwd" title="Forward">&#8594;</button>
+<button id="reload" title="Reload">&#8635;</button><button id="home" title="Home">&#8962;</button>
+<input id="addr" placeholder="Search or type a URL" autocomplete="off">
+<button id="star" title="Bookmark">&#9734;</button><button id="hist" title="History">History</button>
+<button id="find" title="Find in page">Find</button><button id="zout">-</button><button id="zin">+</button>
+<button id="newtab" title="New tab">+</button></div>
+<div id="bm"></div><img id="view" tabindex="0" alt="page"><div id="status">connecting to engine...</div>
+<div id="panel"></div>
+<script>
+const qs=new URLSearchParams(location.search),PORT=qs.get('port')||'19331',START=qs.get('start')||'https://example.com/';
+const VARIANT='firefox';let ws=null,mid=0;const pending=new Map(),tabs=[];let active=null,zoom=1;
+const $=id=>document.getElementById(id);
+function status(s){$('status').textContent=s}
+function send(method,params,sessionId){return new Promise((res,rej)=>{const id=++mid;pending.set(id,{res,rej});
+ const m={id,method,params:params||{}};if(sessionId)m.sessionId=sessionId;ws.send(JSON.stringify(m))})}
+function stripTrack(u){try{const x=new URL(u);let n=0;for(const k of [...x.searchParams.keys()])
+ if(k.startsWith('utm_')||['fbclid','gclid','msclkid','mc_cid','igshid'].includes(k)){x.searchParams.delete(k);n++}
+ return{x:x.href,n}}catch(e){return{x:u,n:0}}}
+function siteKey(u){try{const hn=new URL(u).hostname;if(/^[0-9.]+$/.test(hn))return hn;const h=hn.split('.');return h.length>=2?h[h.length-2]+'.'+h[h.length-1]:h[0]}catch(e){return''}}
+function bucket(u){let h=2166136261;const s='https://'+siteKey(u);for(let i=0;i<s.length;i++){h^=s.charCodeAt(i);h=Math.imul(h,16777619)>>>0}return h%64}
+function omnibox(t){t=t.trim();if(!t)return START;
+ if(/^https?:\/\//i.test(t))return VARIANT==='firefox'?stripTrack(t).x:t;
+ if(!/\s/.test(t)&&t.includes('.')){const u='https://'+t;return VARIANT==='firefox'?stripTrack(u).x:u}
+ return 'https://duckduckgo.com/?q='+encodeURIComponent(t)}
+function store(k,v){try{localStorage.setItem(k,JSON.stringify(v))}catch(e){}}
+function load(k,d){try{return JSON.parse(localStorage.getItem(k))||d}catch(e){return d}}
+let bookmarks=load('bm',[{t:'Example',u:'https://example.com/'},{t:'Wikipedia',u:'https://en.wikipedia.org/'},{t:'DuckDuckGo',u:'https://duckduckgo.com/'}]);
+let history=load('hist',[]);
+function renderBm(){$('bm').innerHTML='';bookmarks.forEach(b=>{const a=document.createElement('a');a.textContent=b.t;a.onclick=()=>navigate(b.u);$('bm').appendChild(a)})}
+function renderTabs(){$('tabs').innerHTML='';tabs.forEach(t=>{const d=document.createElement('div');
+ d.className='tab'+(t===active?' on':'');d.textContent=t.title||t.url||'New tab';
+ const x=document.createElement('b');x.textContent='x';x.onclick=e=>{e.stopPropagation();closeTab(t)};
+ d.appendChild(x);d.onclick=()=>activate(t);$('tabs').appendChild(d)})}
+function viewport(){return{w:Math.max(640,innerWidth),h:Math.max(400,innerHeight-128)}}
+async function cast(t){const v=viewport();t.vw=v.w;t.vh=v.h;
+ await send('Emulation.setDeviceMetricsOverride',{width:v.w,height:v.h,deviceScaleFactor:1,mobile:false},t.sessionId);
+ try{await send('Page.stopScreencast',{},t.sessionId)}catch(e){}
+ await send('Page.startScreencast',{format:'jpeg',quality:72,maxWidth:1680,maxHeight:1050,everyNthFrame:1},t.sessionId)}
+async function newTab(url){const{targetId}=await send('Target.createTarget',{url:'about:blank'});
+ const{sessionId}=await send('Target.attachToTarget',{targetId,flatten:true});
+ const t={targetId,sessionId,url:'',title:'New tab',vw:1280,vh:800};tabs.push(t);
+ await send('Page.enable',{},sessionId);await cast(t);active=t;renderTabs();
+ await send('Page.navigate',{url:omnibox(url||START)},sessionId);$('view').focus();return t}
+async function closeTab(t){try{await send('Target.closeTarget',{targetId:t.targetId})}catch(e){}
+ const i=tabs.indexOf(t);tabs.splice(i,1);if(active===t)active=tabs[Math.max(0,i-1)]||null;
+ if(!active&&tabs.length)active=tabs[0];renderTabs();if(active)cast(active)}
+function activate(t){active=t;renderTabs();cast(t);syncBar()}
+function navigate(u){if(!active)return;send('Page.navigate',{url:omnibox(u)},active.sessionId)}
+function syncBar(){if(!active)return;if(document.activeElement!==$('addr'))$('addr').value=active.url||'';
+ document.title=(active.title||'firefox-core-blood')+' - firefox-core-blood shell';
+ status((VARIANT==='chromium'?('site '+siteKey(active.url)+' | renderer bucket '+bucket(active.url)+' | '):'')+(active.url||''))}
+async function connect(){for(let i=0;i<150;i++){try{
+ let wsUrl=qs.get('ws');if(!wsUrl){const r=await fetch('http://127.0.0.1:'+PORT+'/json/version');const j=await r.json();wsUrl=j.webSocketDebuggerUrl}
+ ws=new WebSocket(wsUrl);
+ ws.onmessage=ev=>{const m=JSON.parse(ev.data);
+  if(m.id&&pending.has(m.id)){const p=pending.get(m.id);pending.delete(m.id);
+   m.error?p.rej(new Error(JSON.stringify(m.error))):p.res(m.result);return}
+  const t=tabs.find(x=>x.sessionId===m.sessionId);if(!t)return;
+  if(m.method==='Page.screencastFrame'){if(t===active)$('view').src='data:image/jpeg;base64,'+m.params.data;
+   send('Page.screencastFrameAck',{sessionId:m.params.sessionId},t.sessionId).catch(()=>{})}
+  if(m.method==='Page.frameNavigated'&&!m.params.frame.parentId){t.url=m.params.frame.url;if(t===active)syncBar()}};
+ await new Promise((res,rej)=>{ws.onopen=res;ws.onerror=rej});
+ status('engine connected (Chromium-family, external)');await newTab(START);
+ if(qs.get('selftest'))setTimeout(selftest,4500);return}catch(e){await new Promise(r=>setTimeout(r,300))}}
+ status('ERROR: engine did not start on port '+PORT)}
+async function selftest(){try{const r=await send('Runtime.evaluate',
+ {expression:'JSON.stringify([location.href,document.title,document.body?document.body.innerText.slice(0,120):""])',returnByValue:true},active.sessionId);
+ document.title='SELFTEST '+r.result.value;status('SELFTEST '+r.result.value)}catch(e){document.title='SELFTEST FAIL '+e}}
+setInterval(async()=>{if(!active||!ws)return;try{const r=await send('Runtime.evaluate',
+ {expression:'JSON.stringify([location.href,document.title])',returnByValue:true},active.sessionId);
+ const u=JSON.parse(r.result.value);active.url=u[0];active.title=u[1]||u[0];renderTabs();syncBar();
+ if(u[0]&&!u[0].startsWith('about:')&&(!history.length||history[0].u!==u[0])){
+  history.unshift({t:u[1]||u[0],u:u[0]});history=history.slice(0,300);store('hist',history)}}catch(e){}},1500);
+$('addr').addEventListener('keydown',e=>{if(e.key==='Enter'){navigate($('addr').value);$('view').focus()}});
+$('back').onclick=async()=>{const h=await send('Page.getNavigationHistory',{},active.sessionId);
+ if(h.currentIndex>0)send('Page.navigateToHistoryEntry',{entryId:h.entries[h.currentIndex-1].id},active.sessionId)};
+$('fwd').onclick=async()=>{const h=await send('Page.getNavigationHistory',{},active.sessionId);
+ if(h.currentIndex<h.entries.length-1)send('Page.navigateToHistoryEntry',{entryId:h.entries[h.currentIndex+1].id},active.sessionId)};
+$('reload').onclick=()=>send('Page.reload',{},active.sessionId);
+$('home').onclick=()=>navigate(START);$('newtab').onclick=()=>newTab('https://duckduckgo.com/');
+$('star').onclick=()=>{if(!active)return;const i=bookmarks.findIndex(b=>b.u===active.url);
+ if(i>=0)bookmarks.splice(i,1);else bookmarks.push({t:active.title||active.url,u:active.url});
+ store('bm',bookmarks);renderBm();status(i>=0?'bookmark removed':'bookmarked')};
+$('hist').onclick=()=>{const p=$('panel');p.style.display=p.style.display==='block'?'none':'block';p.innerHTML='<b>History</b>';
+ history.slice(0,80).forEach(h=>{const a=document.createElement('a');a.textContent=h.t+' - '+h.u;
+ a.onclick=()=>{navigate(h.u);p.style.display='none'};p.appendChild(a)})};
+$('find').onclick=async()=>{const q=prompt('Find in page');if(q)await send('Runtime.evaluate',
+ {expression:'window.find('+JSON.stringify(q)+')'},active.sessionId)};
+$('zin').onclick=()=>{zoom=Math.min(3,zoom+0.1);send('Emulation.setPageScaleFactor',{pageScaleFactor:zoom},active.sessionId)};
+$('zout').onclick=()=>{zoom=Math.max(0.3,zoom-0.1);send('Emulation.setPageScaleFactor',{pageScaleFactor:zoom},active.sessionId)};
+function coords(e){const r=$('view').getBoundingClientRect();
+ return{x:(e.clientX-r.left)/r.width*active.vw,y:(e.clientY-r.top)/r.height*active.vh}}
+const view=$('view');
+view.addEventListener('mousedown',e=>{view.focus();const c=coords(e);
+ send('Input.dispatchMouseEvent',{type:'mousePressed',x:c.x,y:c.y,button:'left',clickCount:1},active.sessionId)});
+view.addEventListener('mouseup',e=>{const c=coords(e);
+ send('Input.dispatchMouseEvent',{type:'mouseReleased',x:c.x,y:c.y,button:'left',clickCount:1},active.sessionId)});
+let lastMove=0;view.addEventListener('mousemove',e=>{const n=Date.now();if(n-lastMove<50)return;lastMove=n;
+ const c=coords(e);send('Input.dispatchMouseEvent',{type:'mouseMoved',x:c.x,y:c.y},active.sessionId)});
+view.addEventListener('wheel',e=>{e.preventDefault();const c=coords(e);
+ send('Input.dispatchMouseEvent',{type:'mouseWheel',x:c.x,y:c.y,deltaX:e.deltaX,deltaY:e.deltaY},active.sessionId)},{passive:false});
+const KEYS={Enter:13,Backspace:8,Tab:9,Escape:27,Delete:46,ArrowLeft:37,ArrowUp:38,ArrowRight:39,ArrowDown:40,Home:36,End:35,PageUp:33,PageDown:34,' ':32};
+document.addEventListener('keydown',e=>{if(e.target.tagName==='INPUT'||!active)return;
+ if(e.ctrlKey||e.metaKey){const k=e.key.toLowerCase();
+  if(k==='t'){e.preventDefault();newTab('https://duckduckgo.com/');return}
+  if(k==='w'){e.preventDefault();closeTab(active);return}
+  if(k==='l'){e.preventDefault();$('addr').focus();$('addr').select();return}
+  if(k==='r'){e.preventDefault();send('Page.reload',{},active.sessionId);return}
+  if('acvxz'.includes(k)){e.preventDefault();send('Input.dispatchKeyEvent',
+   {type:'keyDown',key:e.key,code:'Key'+k.toUpperCase(),modifiers:2,windowsVirtualKeyCode:k.toUpperCase().charCodeAt(0)},active.sessionId);
+   send('Input.dispatchKeyEvent',{type:'keyUp',key:e.key,modifiers:2},active.sessionId);return}return}
+ if(e.key.length===1&&!KEYS[e.key]){send('Input.insertText',{text:e.key},active.sessionId);return}
+ if(KEYS[e.key]!==undefined){e.preventDefault();const vk=KEYS[e.key];
+  send('Input.dispatchKeyEvent',{type:'keyDown',key:e.key,windowsVirtualKeyCode:vk,nativeVirtualKeyCode:vk},active.sessionId);
+  if(e.key==='Enter'||e.key===' ')send('Input.dispatchKeyEvent',{type:'char',key:e.key,text:e.key==='Enter'?'\r':' ',windowsVirtualKeyCode:vk},active.sessionId);
+  send('Input.dispatchKeyEvent',{type:'keyUp',key:e.key,windowsVirtualKeyCode:vk},active.sessionId)}});
+addEventListener('resize',()=>{if(active)cast(active)});
+renderBm();connect();
+</script></body></html>"#
+}
+
+fn newtab_html() -> str {
+    r#"<!doctype html><html><head><meta charset="utf-8"><title>firefox-core-blood</title>
+<style>body{font-family:system-ui,sans-serif;background:rgb(32,33,36);color:rgb(232,234,237);text-align:center;padding-top:12vh}
+h1{font-size:40px}input{width:min(640px,85vw);padding:14px 18px;border-radius:24px;border:0;font-size:17px}
+a{color:rgb(160,200,255);margin:0 10px}ul{list-style:none;padding:0}li{margin:8px}
+.note{color:rgb(170,170,170);font-size:13px;max-width:640px;margin:24px auto}</style></head><body>
+<h1>firefox-core-blood</h1><form id="f"><input id="q" placeholder="Search DuckDuckGo or type a URL" autofocus></form>
+<p><a href="https://example.com/">Example</a><a href="https://en.wikipedia.org/">Wikipedia</a>
+<a href="https://duckduckgo.com/">DuckDuckGo</a></p><ul id="recent"></ul>
+<p class="note">Blood owns URL policy, tracking-parameter stripping, profile and this start page. Rendering/TLS/JS: external engine (Firefox if installed, else Chromium-family), declared honestly. Not affiliated with Mozilla.</p><script>
+document.getElementById('f').onsubmit=e=>{e.preventDefault();const t=document.getElementById('q').value.trim();
+ location.href=/^https?:\/\//i.test(t)?t:(!/\s/.test(t)&&t.includes('.')?'https://'+t:
+ 'https://duckduckgo.com/?q='+encodeURIComponent(t))};
+try{chrome.history.search({text:'',maxResults:8},items=>{const ul=document.getElementById('recent');
+ (items||[]).forEach(i=>{const li=document.createElement('li');const a=document.createElement('a');
+ a.href=i.url;a.textContent=i.title||i.url;li.appendChild(a);ul.appendChild(li)})})}catch(e){}
+</script></body></html>"#
+}
+
+fn popup_html() -> str {
+    r#"<!doctype html><html><head><meta charset="utf-8"><style>
+body{font-family:system-ui,sans-serif;width:320px;padding:12px}code{word-break:break-all}</style></head>
+<body><h3>firefox-core-blood</h3><div id="info">loading...</div><script>
+chrome.tabs.query({active:true,currentWindow:true},tabs=>{const u=(tabs[0]||{}).url||'';
+ let extra='';extra='Tracking parameters stripped so far are counted in extension storage; utm_*/fbclid/gclid/msclkid/mc_cid/igshid are removed before navigation.';
+ document.getElementById('info').innerHTML='<code>'+u+'</code><p>'+extra+'</p>'});
+</script></body></html>"#
+}
+
+fn background_js() -> str {
+    r#"// Tracking-parameter stripping (Firefox-style), declared and counted.
+const KEYS=['fbclid','gclid','msclkid','mc_cid','igshid'];
+chrome.webNavigation.onBeforeNavigate.addListener(d=>{
+ if(d.frameId!==0)return;let u;try{u=new URL(d.url)}catch(e){return}
+ if(!/^https?:$/.test(u.protocol))return;let n=0;
+ for(const k of [...u.searchParams.keys()])
+  if(k.startsWith('utm_')||KEYS.includes(k)){u.searchParams.delete(k);n++}
+ if(n>0){chrome.storage.local.get('stripped',r=>{
+   chrome.storage.local.set({stripped:(r.stripped||0)+n})});
+  chrome.tabs.update(d.tabId,{url:u.href})}});
+"#
+}
+
+fn manifest_json() -> str {
+    r#"{"manifest_version":3,"name":"firefox-core-blood","version":"0.3.0","description":"Tracking-parameter stripping, new tab, bookmarks/history. Blood shell; external engine renders.","permissions":["webNavigation","tabs","storage","bookmarks","history"],"host_permissions":["<all_urls>"],"background":{"service_worker":"background.js"},"chrome_url_overrides":{"newtab":"newtab.html"},"action":{"default_popup":"popup.html","default_title":"firefox-core-blood"}}"#
+}
+
+/// Create profile + extension + start page; returns profile dir.
+fn prepare_profile() -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let base = data_dir()
+    let profile = base.clone()
+    profile.push("/profile")
+    let ext = base.clone()
+    ext.push("/extension")
+    std.sys.Fs.make_dir_all(profile)?
+    std.sys.Fs.make_dir_all(ext)?
+    let p = ext.clone()
+    p.push("/manifest.json")
+    write_file(p, manifest_json())?
+    let p2 = ext.clone()
+    p2.push("/background.js")
+    write_file(p2, background_js())?
+    let p3 = ext.clone()
+    p3.push("/newtab.html")
+    write_file(p3, newtab_html())?
+    let p4 = ext.clone()
+    p4.push("/popup.html")
+    write_file(p4, popup_html())?
+    let start = base.clone()
+    start.push("/start.html")
+    write_file(start, newtab_html())?
+    let shell = base.clone()
+    shell.push("/shell.html")
+    write_file(shell, shell_html())?
+    // Seed bookmarks only when the profile has none yet.
+    let default_dir = profile.clone()
+    default_dir.push("/Default")
+    std.sys.Fs.make_dir_all(default_dir)?
+    let bm = default_dir.clone()
+    bm.push("/Bookmarks")
+    if !std.sys.Fs.exists(bm)? {
+        write_file(bm, "{\"roots\":{\"bookmark_bar\":{\"children\":[{\"name\":\"Example\",\"type\":\"url\",\"url\":\"https://example.com/\"},{\"name\":\"Wikipedia\",\"type\":\"url\",\"url\":\"https://en.wikipedia.org/\"},{\"name\":\"DuckDuckGo\",\"type\":\"url\",\"url\":\"https://duckduckgo.com/\"}],\"name\":\"Bookmarks bar\",\"type\":\"folder\"},\"other\":{\"children\":[],\"name\":\"Other bookmarks\",\"type\":\"folder\"},\"synced\":{\"children\":[],\"name\":\"Mobile bookmarks\",\"type\":\"folder\"}},\"version\":1}")?
+    }
+    profile
+}
+
+fn join_args(args: Vec<str>, start: u64) -> str {
+    let out = ""
+    let i = start
+    loop {
+        if i >= args.len() { break }
+        if i > start { out.push(" ") }
+        out.push(args[i])
+        i += 1
+    }
+    out
+}
+
+fn gui(args: Vec<str>) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.sys.Nonzero } {
+    let engine = find_engine()?
+    if engine.is_empty() {
+        return "no browser engine found. Install chromium (or firefox for this variant), or set BLOOD_BROWSER_ENGINE=/path/to/browser. Blood owns the shell/policy; rendering/TLS/JS come from that external engine.\n"
+    }
+    let profile = prepare_profile()?
+    let base = data_dir()
+    let target = omnibox(join_args(args, 1))
+    let is_firefox = engine.contains("firefox")
+    let argv: Vec<str> = [engine.clone()]
+    if is_firefox {
+        let ffprofile = base.clone()
+        ffprofile.push("/firefox-profile")
+        std.sys.Fs.make_dir_all(ffprofile)?
+        let userjs = ffprofile.clone()
+        userjs.push("/user.js")
+        write_file(userjs, "user_pref(\"privacy.trackingprotection.enabled\", true);\nuser_pref(\"privacy.trackingprotection.socialtracking.enabled\", true);\nuser_pref(\"browser.startup.homepage\", \"https://duckduckgo.com/\");\nuser_pref(\"browser.search.defaultenginename\", \"DuckDuckGo\");\n")?
+        argv.push("-profile")
+        argv.push(ffprofile)
+        argv.push("-no-remote")
+        if target.is_empty() { argv.push("https://duckduckgo.com/") } else { argv.push(target.clone()) }
+    } else {
+        let udd = "--user-data-dir="
+        udd.push(profile)
+        argv.push(udd)
+        let ext = base.clone()
+        ext.push("/extension")
+        let load = "--load-extension="
+        load.push(ext)
+        argv.push(load)
+        argv.push("--no-first-run")
+        maybe_no_sandbox(mut argv)
+        argv.push("--no-default-browser-check")
+        argv.push("--block-third-party-cookies")
+        if target.is_empty() {
+            let start = "file://"
+            start.push(base)
+            start.push("/start.html")
+            argv.push(start)
+        } else {
+            argv.push(target.clone())
+        }
+    }
+    launch_detached(argv)?
+    let out = "firefox-core-blood 0.3.0 gui: engine="
+    out.push(engine)
+    out.push(" profile=")
+    out.push(profile)
+    out.push("\nBlood owns URL policy/omnibox/profile/extension/start page; the external engine renders pages (TLS/JS/CSS). Tracking parameters are stripped by our extension (Chromium engine) or tracking protection prefs (Firefox engine).\n")
+    out
+}
+
+fn shell_mode(args: Vec<str>) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.sys.Nonzero } {
+    let engine = find_chromium()?
+    if engine.is_empty() {
+        return "shell mode needs a Chromium-family engine (DevTools protocol). Install chromium or set BLOOD_BROWSER_ENGINE. Blood owns the shell; the engine renders.\n"
+    }
+    let profile = prepare_profile()?
+    let base = data_dir()
+    let target = omnibox(join_args(args, 1))
+    let start_url = if target.is_empty() { "https://duckduckgo.com/" } else { target.clone() }
+    // Headless engine process (rendering only), driven by our shell.
+    let headless_profile = base.clone()
+    headless_profile.push("/shell-engine-profile")
+    let hargv: Vec<str> = [engine.clone(), "--headless=new", "--disable-gpu",
+        "--remote-debugging-port=19331", "--remote-allow-origins=*",
+        "--no-first-run", "--no-default-browser-check"]
+    let hudd = "--user-data-dir="
+    hudd.push(headless_profile)
+    hargv.push(hudd)
+    hargv.push("--block-third-party-cookies")
+    maybe_no_sandbox(mut hargv)
+    hargv.push("about:blank")
+    launch_detached(hargv)?
+    let ws_url = ""
+    let tries: u64 = 0
+    loop {
+        if tries >= 40 || !ws_url.is_empty() { break }
+        let curl_argv: Vec<str> = ["curl", "-s", "--max-time", "2", "http://127.0.0.1:19331/json/version"]
+        let body = try { run_argv(curl_argv)? } catch {
+            std.sys.Nonzero {} => ""
+            std.sys.IoError {} => ""
+        }
+        let key = find_sub(body, "webSocketDebuggerUrl", 0)
+        if key < codes(body).len() {
+            let rest = slice_str(body, key, codes(body).len())
+            let q1 = find_sub(rest, "ws://", 0)
+            if q1 < codes(rest).len() {
+                let tail = slice_str(rest, q1, codes(rest).len())
+                let q2 = find_code(codes(tail), 34, 0)
+                ws_url = slice_str(tail, 0, q2)
+            }
+        }
+        if ws_url.is_empty() {
+            let sleep_argv: Vec<str> = ["sleep", "0.25"]
+            let _slept = try { run_argv(sleep_argv)? } catch {
+                std.sys.Nonzero {} => ""
+                std.sys.IoError {} => ""
+            }
+        }
+        tries += 1
+    }
+    // Blood-owned shell window: tabs/address/back/forward/reload/
+    // bookmarks/history/search, painting the engine screencast.
+    let shell_url = "file://"
+    shell_url.push(base)
+    shell_url.push("/shell.html?port=19331&start=")
+    shell_url.push(percent_encode(start_url))
+    if !ws_url.is_empty() {
+        shell_url.push("&ws=")
+        shell_url.push(percent_encode(ws_url))
+    }
+    let ui_profile = base.clone()
+    ui_profile.push("/shell-ui-profile")
+    let uargv: Vec<str> = [engine.clone()]
+    let app = "--app="
+    app.push(shell_url)
+    uargv.push(app)
+    let uudd = "--user-data-dir="
+    uudd.push(ui_profile)
+    uargv.push(uudd)
+    uargv.push("--no-first-run")
+    uargv.push("--window-size=1280,860")
+    maybe_no_sandbox(mut uargv)
+    launch_detached(uargv)?
+    let out = "firefox-core-blood 0.3.0 shell: Blood-owned shell window, engine="
+    out.push(engine)
+    out.push(" (external rendering/TLS/JS via DevTools protocol, port 19331)\n")
+    out
+}
+
+fn doctor() -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let out = "firefox-core-blood 0.3.0 doctor\n"
+    let engine = find_engine()?
+    out.push("gui engine: ")
+    out.push(if engine.is_empty() { "NOT FOUND (install chromium/firefox or set BLOOD_BROWSER_ENGINE)" } else { engine })
+    out.push("\n")
+    let chrom = find_chromium()?
+    out.push("shell engine (Chromium-family): ")
+    out.push(if chrom.is_empty() { "NOT FOUND" } else { chrom })
+    out.push("\n")
+    for tool in ["curl", "node"] {
+        out.push(tool)
+        out.push(": ")
+        let w = which(tool)
+        out.push(if w.is_empty() { "NOT FOUND" } else { w })
+        out.push("\n")
+    }
+    out.push("profile dir: ")
+    out.push(data_dir())
+    out.push("\n")
+    out
+}
+
 
 test "normalizes case port and dots" {
     assert serialize(parse_url("HTTPS://Example.COM:443/a/../b/./c")) == "https://example.com/b/c"
@@ -684,4 +1227,26 @@ test "history truncates forward" {
     h = history_push(h, "https://c.example/")
     h = history_forward(h)
     assert h.entries[h.index] == "https://c.example/"
+}
+
+test "omnibox search domain and url" {
+    assert omnibox("hello world") == "https://duckduckgo.com/?q=hello%20world"
+    assert omnibox("example.com/x") == "https://example.com/x"
+    assert omnibox("https://example.com/") == "https://example.com/"
+    assert omnibox("") == ""
+    assert omnibox("http://localhost:8899/") == "http://localhost:8899/"
+    assert omnibox("javascript:alert(1)").starts_with("https://duckduckgo.com/")
+}
+
+test "percent encode utf8" {
+    assert percent_encode("a b") == "a%20b"
+    assert percent_encode("é") == "%C3%A9"
+}
+
+test "shell and extension assets generated" {
+    assert shell_html().contains("id=\"addr\"")
+    assert shell_html().contains("id=\"tabs\"")
+    assert shell_html().contains("Page.startScreencast")
+    assert manifest_json().contains("manifest_version")
+    assert newtab_html().contains("DuckDuckGo")
 }
